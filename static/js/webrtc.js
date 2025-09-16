@@ -17,16 +17,24 @@ class WebRTCVideoCall {
         this.roomId = this.getRoomId();
         this.isVideoEnabled = true;
         this.isAudioEnabled = true;
+        this.isConnected = false;
+        this.reconnectAttempts = 0;
+        this.maxReconnectAttempts = 5;
 
         this.iceServers = {
             iceServers: [
                 { urls: 'stun:stun.l.google.com:19302' },
-                { urls: 'stun:stun1.l.google.com:19302' }
+                { urls: 'stun:stun1.l.google.com:19302' },
+                { urls: 'stun:stun2.l.google.com:19302' }
             ]
         };
 
-        // Track negotiation states to prevent race conditions
-        this.negotiationStates = new Map();
+        // Track connection states
+        this.connectionStates = new Map();
+        this.pendingConnections = new Set();
+        this.allUsers = new Set();
+        this.connectedUsers = new Set(); // Users we have successful connections with
+        this.syncInterval = null;
 
         this.init();
     }
@@ -44,6 +52,7 @@ class WebRTCVideoCall {
         this.currentUserId.textContent = this.userId;
         this.setupEventListeners();
         await this.connectWebSocket();
+        this.startPeriodicSync();
     }
 
     setupEventListeners() {
@@ -51,6 +60,16 @@ class WebRTCVideoCall {
         this.endCallBtn.addEventListener('click', () => this.endCall());
         this.toggleVideoBtn.addEventListener('click', () => this.toggleVideo());
         this.toggleAudioBtn.addEventListener('click', () => this.toggleAudio());
+
+        // Handle page visibility changes
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                console.log('Page hidden, pausing video processing');
+            } else {
+                console.log('Page visible, resuming video processing');
+                this.checkAndRestoreConnections();
+            }
+        });
     }
 
     async connectWebSocket() {
@@ -61,18 +80,42 @@ class WebRTCVideoCall {
             this.websocket = new WebSocket(wsUrl);
 
             this.websocket.onopen = () => {
+                this.isConnected = true;
+                this.reconnectAttempts = 0;
                 this.updateConnectionStatus('Connected');
                 console.log('WebSocket connected');
+
+                // Request current user list and announce presence
+                this.sendWebSocketMessage({
+                    type: 'get-users',
+                    userId: this.userId
+                });
+
+                // Announce that we're ready
+                setTimeout(() => {
+                    this.broadcastConnectionState();
+                }, 1000);
             };
 
             this.websocket.onmessage = (event) => {
-                const data = JSON.parse(event.data);
-                this.handleWebSocketMessage(data);
+                try {
+                    const data = JSON.parse(event.data);
+                    this.handleWebSocketMessage(data);
+                } catch (error) {
+                    console.error('Error parsing WebSocket message:', error);
+                }
             };
 
             this.websocket.onclose = () => {
+                this.isConnected = false;
                 this.updateConnectionStatus('Disconnected');
                 console.log('WebSocket disconnected');
+
+                // Stop periodic sync
+                this.stopPeriodicSync();
+
+                // Attempt to reconnect
+                this.attemptReconnect();
             };
 
             this.websocket.onerror = (error) => {
@@ -83,10 +126,29 @@ class WebRTCVideoCall {
         } catch (error) {
             console.error('Failed to connect WebSocket:', error);
             this.updateConnectionStatus('Connection Failed');
+            this.attemptReconnect();
+        }
+    }
+
+    async attemptReconnect() {
+        if (this.reconnectAttempts < this.maxReconnectAttempts) {
+            this.reconnectAttempts++;
+            console.log(`Attempting to reconnect... (${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
+
+            setTimeout(() => {
+                if (!this.isConnected) {
+                    this.connectWebSocket();
+                }
+            }, 2000 * this.reconnectAttempts); // Exponential backoff
+        } else {
+            console.error('Max reconnection attempts reached');
+            this.updateConnectionStatus('Connection Failed');
         }
     }
 
     handleWebSocketMessage(data) {
+        console.log('Received WebSocket message:', data.type, data);
+
         switch (data.type) {
             case 'room-joined':
                 this.handleRoomJoined(data);
@@ -96,6 +158,15 @@ class WebRTCVideoCall {
                 break;
             case 'user-left':
                 this.handleUserLeft(data);
+                break;
+            case 'users-list':
+                this.handleUsersList(data);
+                break;
+            case 'connection-state':
+                this.handleConnectionState(data);
+                break;
+            case 'user-sync':
+                this.handleUserSync(data);
                 break;
             case 'offer':
                 this.handleOffer(data);
@@ -109,6 +180,8 @@ class WebRTCVideoCall {
             case 'ready-for-call':
                 this.handleReadyForCall(data);
                 break;
+            default:
+                console.warn('Unknown message type:', data.type);
         }
     }
 
@@ -117,19 +190,35 @@ class WebRTCVideoCall {
         console.log('Joined room:', data.roomId);
         console.log('Current users in room:', data.users);
 
-        // If we have a local stream and there are existing users, connect to them
-        if (this.localStream && data.users.length > 1) {
-            data.users.forEach(userId => {
-                if (userId !== this.userId && !this.peerConnections.has(userId)) {
-                    this.createPeerConnection(userId);
+        // Update all users set
+        this.allUsers.clear();
+        data.users.forEach(userId => {
+            if (userId !== this.userId) {
+                this.allUsers.add(userId);
+            }
+        });
 
-                    // Use deterministic negotiation: lower user ID creates offer
-                    if (this.userId < userId) {
-                        console.log(`I (${this.userId}) will create offer for existing user ${userId}`);
-                        setTimeout(() => this.createOffer(userId), 100);
-                    }
-                }
-            });
+        // If we have a local stream and there are existing users, connect to them
+        if (this.localStream && this.allUsers.size > 0) {
+            this.connectToAllUsers();
+        }
+    }
+
+    handleUsersList(data) {
+        console.log('Received users list:', data.users);
+        this.updateUserCount(data.users.length);
+
+        // Update all users set
+        this.allUsers.clear();
+        data.users.forEach(userId => {
+            if (userId !== this.userId) {
+                this.allUsers.add(userId);
+            }
+        });
+
+        // If we have a local stream, connect to all users
+        if (this.localStream) {
+            this.connectToAllUsers();
         }
     }
 
@@ -138,6 +227,11 @@ class WebRTCVideoCall {
         console.log('User joined:', data.userId);
         console.log('Updated users in room:', data.users);
 
+        // Add to all users set
+        if (data.userId !== this.userId) {
+            this.allUsers.add(data.userId);
+        }
+
         // Only create connection if we have a local stream and it's not ourselves
         if (this.localStream && data.userId !== this.userId) {
             this.createPeerConnection(data.userId);
@@ -145,25 +239,131 @@ class WebRTCVideoCall {
             // Use deterministic negotiation: lower user ID creates offer
             if (this.userId < data.userId) {
                 console.log(`I (${this.userId}) will create offer for new user ${data.userId}`);
-                setTimeout(() => this.createOffer(data.userId), 100);
+                setTimeout(() => this.createOffer(data.userId), 200);
             }
         } else if (data.userId !== this.userId) {
-            // Otherwise, store the user ID to connect when stream is available
-            if (!this.pendingConnections) {
-                this.pendingConnections = [];
-            }
-            this.pendingConnections.push(data.userId);
+            // Otherwise, add to pending connections
+            this.pendingConnections.add(data.userId);
         }
+    }
+
+    connectToAllUsers() {
+        console.log('Connecting to all users:', Array.from(this.allUsers));
+
+        this.allUsers.forEach(userId => {
+            if (!this.peerConnections.has(userId)) {
+                this.createPeerConnection(userId);
+
+                // Use deterministic negotiation: lower user ID creates offer
+                if (this.userId < userId) {
+                    console.log(`I (${this.userId}) will create offer for ${userId}`);
+                    setTimeout(() => this.createOffer(userId), 100);
+                }
+            }
+        });
+
+        // Clear pending connections
+        this.pendingConnections.clear();
+    }
+
+    checkAndRestoreConnections() {
+        console.log('Checking and restoring connections...');
+        if (this.localStream && this.allUsers.size > 0) {
+            // Check for any missing connections and restore them
+            this.allUsers.forEach(userId => {
+                if (!this.peerConnections.has(userId)) {
+                    console.log(`Restoring connection to ${userId}`);
+                    this.createPeerConnection(userId);
+                    if (this.userId < userId) {
+                        setTimeout(() => this.createOffer(userId), 100);
+                    }
+                }
+            });
+        }
+    }
+
+    startPeriodicSync() {
+        console.log('Starting periodic sync...');
+        this.syncInterval = setInterval(() => {
+            this.broadcastConnectionState();
+            this.verifyAndRepairConnections();
+        }, 3000); // Every 3 seconds as requested
+    }
+
+    stopPeriodicSync() {
+        if (this.syncInterval) {
+            clearInterval(this.syncInterval);
+            this.syncInterval = null;
+            console.log('Periodic sync stopped');
+        }
+    }
+
+    broadcastConnectionState() {
+        if (!this.isConnected || !this.websocket) return;
+
+        const state = {
+            type: 'connection-state',
+            userId: this.userId,
+            hasMedia: !!this.localStream,
+            connectedUsers: Array.from(this.connectedUsers),
+            allUsers: Array.from(this.allUsers),
+            timestamp: Date.now()
+        };
+
+        this.sendWebSocketMessage(state);
+    }
+
+    verifyAndRepairConnections() {
+        console.log('Verifying and repairing connections...');
+
+        // Check if we should have connections but don't
+        if (this.localStream && this.allUsers.size > 0) {
+            this.allUsers.forEach(userId => {
+                const connection = this.peerConnections.get(userId);
+
+                // If no connection exists, create one
+                if (!connection) {
+                    console.log(`Creating missing connection to ${userId}`);
+                    this.createPeerConnection(userId);
+                    if (this.userId < userId) {
+                        setTimeout(() => this.createOffer(userId), 100);
+                    }
+                }
+                // If connection exists but is failed, reconnect
+                else if (connection.connectionState === 'failed' ||
+                         connection.connectionState === 'disconnected') {
+                    console.log(`Reconnecting to failed user ${userId}`);
+                    this.reconnectToUser(userId);
+                }
+            });
+        }
+
+        // Clean up connections to users who are no longer in the room
+        this.peerConnections.forEach((connection, userId) => {
+            if (!this.allUsers.has(userId)) {
+                console.log(`Cleaning up connection to user who left: ${userId}`);
+                connection.close();
+                this.peerConnections.delete(userId);
+                this.connectionStates.delete(userId);
+                this.connectedUsers.delete(userId);
+                this.removeRemoteVideo(userId);
+            }
+        });
     }
 
     handleUserLeft(data) {
         this.updateUserCount(data.users.length);
         console.log('User left:', data.userId);
 
+        // Remove from all users set
+        this.allUsers.delete(data.userId);
+        this.pendingConnections.delete(data.userId);
+        this.connectedUsers.delete(data.userId);
+
         if (this.peerConnections.has(data.userId)) {
             this.peerConnections.get(data.userId).close();
             this.peerConnections.delete(data.userId);
-            this.negotiationStates.delete(data.userId);
+            this.connectionStates.delete(data.userId);
             this.removeRemoteVideo(data.userId);
         }
     }
@@ -183,38 +383,99 @@ class WebRTCVideoCall {
         }
     }
 
+    handleConnectionState(data) {
+        console.log('Received connection state from:', data.userId);
+
+        // Update our knowledge of this user's state
+        if (data.hasMedia && !this.allUsers.has(data.userId)) {
+            console.log(`Adding user ${data.userId} to all users based on connection state`);
+            this.allUsers.add(data.userId);
+
+            // If we have media, connect to this user
+            if (this.localStream) {
+                this.createPeerConnection(data.userId);
+                if (this.userId < data.userId) {
+                    setTimeout(() => this.createOffer(data.userId), 100);
+                }
+            }
+        }
+
+        // If this user has different users than we do, sync up
+        if (data.allUsers && Array.isArray(data.allUsers)) {
+            data.allUsers.forEach(userId => {
+                if (userId !== this.userId && !this.allUsers.has(userId)) {
+                    console.log(`Adding missing user ${userId} from connection state sync`);
+                    this.allUsers.add(userId);
+
+                    if (this.localStream && !this.peerConnections.has(userId)) {
+                        this.createPeerConnection(userId);
+                        if (this.userId < userId) {
+                            setTimeout(() => this.createOffer(userId), 100);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    handleUserSync(data) {
+        console.log('Received user sync from:', data.userId);
+        console.log('Sync users:', data.users);
+
+        // Update our user list based on sync
+        if (data.users && Array.isArray(data.users)) {
+            data.users.forEach(userId => {
+                if (userId !== this.userId && !this.allUsers.has(userId)) {
+                    console.log(`Adding missing user ${userId} from user sync`);
+                    this.allUsers.add(userId);
+
+                    if (this.localStream && !this.peerConnections.has(userId)) {
+                        this.createPeerConnection(userId);
+                        if (this.userId < userId) {
+                            setTimeout(() => this.createOffer(userId), 100);
+                        }
+                    }
+                }
+            });
+        }
+
+        // Also trigger a connection state verification
+        setTimeout(() => this.verifyAndRepairConnections(), 1000);
+    }
+
     async startCall() {
         try {
+            console.log('Starting call...');
             this.localStream = await navigator.mediaDevices.getUserMedia({
-                video: true,
-                audio: true
+                video: {
+                    width: { ideal: 1280 },
+                    height: { ideal: 720 }
+                },
+                audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true
+                }
             });
 
             this.localVideo.srcObject = this.localStream;
             this.startCallBtn.disabled = true;
             this.endCallBtn.disabled = false;
 
-            // Connect to any pending users that joined before we had a stream
-            if (this.pendingConnections && this.pendingConnections.length > 0) {
-                this.pendingConnections.forEach(userId => {
-                    if (!this.peerConnections.has(userId)) {
-                        this.createPeerConnection(userId);
+            console.log('Local stream obtained, connecting to all users...');
 
-                        // Use deterministic negotiation: lower user ID creates offer
-                        if (this.userId < userId) {
-                            console.log(`I (${this.userId}) will create offer for ${userId}`);
-                            setTimeout(() => this.createOffer(userId), 100);
-                        }
-                    }
-                });
-                this.pendingConnections = [];
-            }
+            // Connect to all users
+            this.connectToAllUsers();
 
             // Also broadcast to all users that we're ready to connect
             this.sendWebSocketMessage({
                 type: 'ready-for-call',
                 userId: this.userId
             });
+
+            // Trigger immediate connection state broadcast
+            setTimeout(() => this.broadcastConnectionState(), 500);
+
+            console.log('Call started successfully');
 
         } catch (error) {
             console.error('Error accessing media devices:', error);
@@ -223,6 +484,8 @@ class WebRTCVideoCall {
     }
 
     endCall() {
+        console.log('Ending call...');
+
         if (this.localStream) {
             this.localStream.getTracks().forEach(track => track.stop());
             this.localStream = null;
@@ -234,19 +497,25 @@ class WebRTCVideoCall {
             this.removeRemoteVideo(userId);
         });
         this.peerConnections.clear();
-        this.negotiationStates.clear();
+        this.connectionStates.clear();
+        this.connectedUsers.clear();
 
         this.startCallBtn.disabled = false;
         this.endCallBtn.disabled = true;
+
+        console.log('Call ended');
     }
 
     createPeerConnection(userId) {
+        console.log(`Creating peer connection for user: ${userId}`);
+
         const peerConnection = new RTCPeerConnection(this.iceServers);
 
-        // Initialize negotiation state
-        this.negotiationStates.set(userId, {
+        // Initialize connection state
+        this.connectionStates.set(userId, {
             isNegotiating: false,
-            hasReceivedOffer: false
+            hasReceivedOffer: false,
+            connection: peerConnection
         });
 
         peerConnection.onicecandidate = (event) => {
@@ -260,18 +529,25 @@ class WebRTCVideoCall {
         };
 
         peerConnection.ontrack = (event) => {
+            console.log(`Received track from ${userId}:`, event.track.kind);
             this.addRemoteVideo(userId, event.streams[0]);
         };
 
         peerConnection.onconnectionstatechange = () => {
             console.log(`Connection state with ${userId}:`, peerConnection.connectionState);
+
+            if (peerConnection.connectionState === 'connected') {
+                this.connectedUsers.add(userId);
+                console.log(`Successfully connected to ${userId}. Total connections: ${this.connectedUsers.size}`);
+            } else if (peerConnection.connectionState === 'failed' || peerConnection.connectionState === 'disconnected') {
+                this.connectedUsers.delete(userId);
+                console.log(`Connection to ${userId} failed, attempting to reconnect...`);
+                setTimeout(() => this.reconnectToUser(userId), 2000);
+            }
         };
 
-        peerConnection.onnegotiationneeded = async () => {
-            const state = this.negotiationStates.get(userId);
-            if (state && !state.isNegotiating && !state.hasReceivedOffer) {
-                await this.handleNegotiationNeeded(userId);
-            }
+        peerConnection.oniceconnectionstatechange = () => {
+            console.log(`ICE connection state with ${userId}:`, peerConnection.iceConnectionState);
         };
 
         if (this.localStream) {
@@ -281,10 +557,33 @@ class WebRTCVideoCall {
         }
 
         this.peerConnections.set(userId, peerConnection);
+        console.log(`Peer connection created for ${userId}`);
+    }
+
+    async reconnectToUser(userId) {
+        if (this.localStream && this.allUsers.has(userId)) {
+            console.log(`Reconnecting to user: ${userId}`);
+
+            // Close existing connection
+            if (this.peerConnections.has(userId)) {
+                this.peerConnections.get(userId).close();
+                this.peerConnections.delete(userId);
+                this.connectionStates.delete(userId);
+                this.connectedUsers.delete(userId);
+            }
+
+            // Create new connection
+            this.createPeerConnection(userId);
+
+            // Use deterministic negotiation
+            if (this.userId < userId) {
+                setTimeout(() => this.createOffer(userId), 100);
+            }
+        }
     }
 
     async handleNegotiationNeeded(userId) {
-        const state = this.negotiationStates.get(userId);
+        const state = this.connectionStates.get(userId);
         if (!state || state.isNegotiating) return;
 
         state.isNegotiating = true;
@@ -303,7 +602,7 @@ class WebRTCVideoCall {
                 return;
             }
 
-            const state = this.negotiationStates.get(userId);
+            const state = this.connectionStates.get(userId);
             if (state && (state.isNegotiating || state.hasReceivedOffer)) {
                 console.log(`Skipping offer creation for ${userId} - negotiation in progress or offer already received`);
                 return;
@@ -322,7 +621,7 @@ class WebRTCVideoCall {
             console.log(`Offer sent to user: ${userId}`);
         } catch (error) {
             console.error('Error creating offer:', error);
-            const state = this.negotiationStates.get(userId);
+            const state = this.connectionStates.get(userId);
             if (state) state.isNegotiating = false;
         }
     }
@@ -338,7 +637,7 @@ class WebRTCVideoCall {
                 peerConnection = this.peerConnections.get(data.from);
             }
 
-            const state = this.negotiationStates.get(data.from);
+            const state = this.connectionStates.get(data.from);
             if (state) {
                 state.hasReceivedOffer = true;
                 state.isNegotiating = true;
@@ -361,7 +660,7 @@ class WebRTCVideoCall {
             }
         } catch (error) {
             console.error('Error handling offer:', error);
-            const state = this.negotiationStates.get(data.from);
+            const state = this.connectionStates.get(data.from);
             if (state) {
                 state.isNegotiating = false;
             }
@@ -371,7 +670,7 @@ class WebRTCVideoCall {
     async handleAnswer(data) {
         try {
             const peerConnection = this.peerConnections.get(data.from);
-            const state = this.negotiationStates.get(data.from);
+            const state = this.connectionStates.get(data.from);
 
             if (peerConnection) {
                 console.log(`Received answer from user: ${data.from}`);
@@ -382,7 +681,7 @@ class WebRTCVideoCall {
             }
         } catch (error) {
             console.error('Error handling answer:', error);
-            const state = this.negotiationStates.get(data.from);
+            const state = this.connectionStates.get(data.from);
             if (state) {
                 state.isNegotiating = false;
             }

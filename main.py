@@ -4,6 +4,7 @@ from fastapi.templating import Jinja2Templates
 from fastapi.responses import HTMLResponse
 from typing import Dict
 import logging
+import asyncio
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ class Room:
         self.clients[client_id] = websocket
         self.client_info[client_id] = {"id": client_id}
 
+        # Broadcast user joined event
         await self.broadcast(
             {
                 "type": "user-joined",
@@ -33,11 +35,23 @@ class Room:
             }
         )
 
+        # Send room joined event to the new user
         await websocket.send_json(
             {
                 "type": "room-joined",
                 "roomId": self.room_id,
                 "users": list(self.clients.keys()),
+            }
+        )
+
+        # Also broadcast existing user list to help with synchronization
+        await asyncio.sleep(0.5)  # Small delay to ensure connection is established
+        await self.broadcast(
+            {
+                "type": "user-sync",
+                "userId": client_id,
+                "users": list(self.clients.keys()),
+                "timestamp": asyncio.get_event_loop().time(),
             }
         )
 
@@ -135,7 +149,28 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str, client_id: str)
                         "userId": data["userId"],
                         "from": client_id,
                     },
-                    exclude_client=client_id
+                    exclude_client=client_id,
+                )
+            elif data["type"] == "get-users":
+                await websocket.send_json(
+                    {
+                        "type": "users-list",
+                        "users": list(room.clients.keys()),
+                        "roomId": room_id,
+                    }
+                )
+            elif data["type"] == "connection-state":
+                # Broadcast connection state to all other users for synchronization
+                await room.broadcast(
+                    {
+                        "type": "connection-state",
+                        "userId": data["userId"],
+                        "hasMedia": data["hasMedia"],
+                        "connectedUsers": data["connectedUsers"],
+                        "allUsers": data["allUsers"],
+                        "timestamp": data["timestamp"],
+                    },
+                    exclude_client=client_id,
                 )
 
     except WebSocketDisconnect:

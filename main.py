@@ -15,7 +15,8 @@ templates = Jinja2Templates(directory="templates")
 
 
 class Room:
-    def __init__(self):
+    def __init__(self, room_id: str):
+        self.room_id = room_id
         self.clients: Dict[str, WebSocket] = {}
         self.client_info: Dict[str, dict] = {}
 
@@ -35,12 +36,12 @@ class Room:
         await websocket.send_json(
             {
                 "type": "room-joined",
-                "roomId": "default",
+                "roomId": self.room_id,
                 "users": list(self.clients.keys()),
             }
         )
 
-        logger.info(f"Client {client_id} joined room")
+        logger.info(f"Client {client_id} joined room {self.room_id}")
 
     async def leave(self, client_id: str):
         if client_id in self.clients:
@@ -80,7 +81,7 @@ class Room:
                 await self.leave(client_id)
 
 
-rooms = {"default": Room()}
+rooms = {"default": Room("default")}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -99,7 +100,7 @@ async def get_room(request: Request, room_id: str):
 async def websocket_endpoint(websocket: WebSocket, room_id: str, client_id: str):
     room = rooms.get(room_id)
     if not room:
-        room = Room()
+        room = Room(room_id)
         rooms[room_id] = room
 
     await room.join(websocket, client_id)

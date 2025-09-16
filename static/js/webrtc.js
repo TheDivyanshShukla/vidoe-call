@@ -115,22 +115,39 @@ class WebRTCVideoCall {
     handleRoomJoined(data) {
         this.updateUserCount(data.users.length);
         console.log('Joined room:', data.roomId);
+        console.log('Current users in room:', data.users);
+
+        // If we have a local stream and there are existing users, connect to them
+        if (this.localStream && data.users.length > 1) {
+            data.users.forEach(userId => {
+                if (userId !== this.userId && !this.peerConnections.has(userId)) {
+                    this.createPeerConnection(userId);
+
+                    // Use deterministic negotiation: lower user ID creates offer
+                    if (this.userId < userId) {
+                        console.log(`I (${this.userId}) will create offer for existing user ${userId}`);
+                        setTimeout(() => this.createOffer(userId), 100);
+                    }
+                }
+            });
+        }
     }
 
     handleUserJoined(data) {
         this.updateUserCount(data.users.length);
         console.log('User joined:', data.userId);
+        console.log('Updated users in room:', data.users);
 
-        // Only create connection if we have a local stream
-        if (this.localStream) {
+        // Only create connection if we have a local stream and it's not ourselves
+        if (this.localStream && data.userId !== this.userId) {
             this.createPeerConnection(data.userId);
 
             // Use deterministic negotiation: lower user ID creates offer
             if (this.userId < data.userId) {
-                console.log(`I (${this.userId}) will create offer for ${data.userId}`);
+                console.log(`I (${this.userId}) will create offer for new user ${data.userId}`);
                 setTimeout(() => this.createOffer(data.userId), 100);
             }
-        } else {
+        } else if (data.userId !== this.userId) {
             // Otherwise, store the user ID to connect when stream is available
             if (!this.pendingConnections) {
                 this.pendingConnections = [];

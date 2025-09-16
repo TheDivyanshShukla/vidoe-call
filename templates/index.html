@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebRTC Video Call</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>WebRTC Video Call</h1>
+            <div class="room-info">
+                <span id="room-display">Room: {{ room_id or 'default' }}</span>
+                <span id="user-display">User: <span id="current-user-id"></span></span>
+            </div>
+        </header>
+
+        <main>
+            <div class="video-container">
+                <div class="local-video">
+                    <video id="localVideo" autoplay muted></video>
+                    <div class="video-label">You</div>
+                </div>
+
+                <div id="remoteVideos" class="remote-videos">
+                    <!-- Remote videos will be added here dynamically -->
+                </div>
+            </div>
+
+            <div class="controls">
+                <button id="startCall" class="btn btn-primary">Start Call</button>
+                <button id="endCall" class="btn btn-danger" disabled>End Call</button>
+                <button id="toggleVideo" class="btn btn-secondary">Toggle Video</button>
+                <button id="toggleAudio" class="btn btn-secondary">Toggle Audio</button>
+            </div>
+
+            <div class="status">
+                <div id="connection-status" class="status-indicator">Disconnected</div>
+                <div id="user-count">Users in room: 0</div>
+            </div>
+        </main>
+    </div>
+
+    <script src="/static/js/webrtc.js"></script>
+</body>
+</html>
